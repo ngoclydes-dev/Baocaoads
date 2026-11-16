@@ -37,6 +37,8 @@ jobs:
         env:
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
           PANCAKE_TOKEN: ${{ secrets.PANCAKE_TOKEN }}
+          PANCAKE_TOKEN_103905658090177: ${{ secrets.PANCAKE_TOKEN_103905658090177 }}
+          PANCAKE_TOKEN_108481465282735: ${{ secrets.PANCAKE_TOKEN_108481465282735 }}
           AD_ACCOUNT_1: ${{ secrets.AD_ACCOUNT_1 }}
           AD_ACCOUNT_2: ${{ secrets.AD_ACCOUNT_2 }}
           AD_ACCOUNT_3: ${{ secrets.AD_ACCOUNT_3 }}
