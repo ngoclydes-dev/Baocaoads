@@ -233,46 +233,116 @@ def get_total_spend_month(date_stop: str) -> float:
 
 # ─── PANCAKE API ────────────────────────────────────────────
 
-def get_pancake_conversations(page_id: str, limit: int = 500) -> list:
-    url = f"https://pancake.vn/api/v1/pages/{page_id}/conversations"
-    params = {"access_token": PANCAKE_TOKEN, "limit": limit}
-    resp = requests.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json().get("conversations", [])
+PANCAKE_PUBLIC_BASE = "https://pages.fm/api/public_api/v1"
+PANCAKE_OLD_BASE    = "https://pancake.vn/api/v1"
+VN_TZ_PANCAKE       = timezone(timedelta(hours=7))
+
+
+def pancake_page_token(page_id: str):
+    """Token riêng từng page (secret PANCAKE_TOKEN_<page_id>). Không có thì trả None."""
+    return os.getenv(f"PANCAKE_TOKEN_{page_id}")
+
+
+def pancake_inserted_vn_date(conv: dict) -> str:
+    """inserted_at của Pancake là giờ UTC, không kèm múi giờ -> đổi sang ngày VN (YYYY-MM-DD)."""
+    raw = (conv.get("inserted_at") or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "").split("+")[0])
+        return (dt.replace(tzinfo=timezone.utc).astimezone(VN_TZ_PANCAKE)).strftime("%Y-%m-%d")
+    except ValueError:
+        return raw[:10]
+
+
+def get_pancake_conversations(page_id: str, date_start: str, date_stop: str) -> list:
+    """
+    Lấy hội thoại tạo trong khoảng [date_start, date_stop] (ngày VN).
+    - Có PANCAKE_TOKEN_<page_id>: dùng Public API (page_access_token, không hết hạn theo phiên),
+      lọc since/until và phân trang -> không bị giới hạn 500 hội thoại gần nhất.
+    - Không có: dùng cách cũ (PANCAKE_TOKEN user token, 500 hội thoại gần nhất).
+    Lỗi API sẽ raise để báo cáo hiện "lỗi" thay vì báo 0 SĐT.
+    """
+    page_token = pancake_page_token(page_id)
+    if page_token:
+        since = datetime.strptime(date_start, "%Y-%m-%d").replace(tzinfo=VN_TZ_PANCAKE)
+        until = datetime.strptime(date_stop, "%Y-%m-%d").replace(tzinfo=VN_TZ_PANCAKE) + timedelta(days=1)
+        url = f"{PANCAKE_PUBLIC_BASE}/pages/{page_id}/conversations"
+        seen = {}
+        page_number = 1
+        while page_number <= 50:
+            params = {
+                "page_access_token": page_token,
+                "since": int(since.timestamp()),
+                "until": int(until.timestamp()),
+                "page_number": page_number,
+            }
+            resp = requests.get(url, params=params, timeout=60)
+            if resp.status_code != 200:
+                raise RuntimeError(f"Pancake HTTP {resp.status_code} (page {page_id})")
+            data = resp.json()
+            if isinstance(data, dict) and data.get("success") is False:
+                raise RuntimeError(f"Pancake từ chối page {page_id}: {data.get('message', '')[:120]}")
+            convs = data.get("conversations") or data.get("data") or []
+            new = 0
+            for c in convs:
+                cid = str(c.get("id"))
+                if cid not in seen:
+                    seen[cid] = c
+                    new += 1
+            if not convs or new == 0:
+                break
+            page_number += 1
+            time.sleep(0.3)
+        return list(seen.values())
+
+    if not PANCAKE_TOKEN:
+        raise RuntimeError(f"Thiếu PANCAKE_TOKEN_{page_id} và PANCAKE_TOKEN")
+    url = f"{PANCAKE_OLD_BASE}/pages/{page_id}/conversations"
+    resp = requests.get(url, params={"access_token": PANCAKE_TOKEN, "limit": 500}, timeout=60)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Pancake HTTP {resp.status_code} (page {page_id}) — có thể PANCAKE_TOKEN đã hết hạn")
+    data = resp.json()
+    if isinstance(data, dict) and data.get("success") is False:
+        raise RuntimeError(f"Pancake từ chối page {page_id}: {str(data.get('message', ''))[:120]} — có thể token hết hạn")
+    return data.get("conversations", [])
 
 
 def get_pancake_new_phones(page_id: str, date_start: str, date_stop: str) -> list:
-    conversations = get_pancake_conversations(page_id, limit=500)
+    conversations = get_pancake_conversations(page_id, date_start, date_stop)
     seen_phones = set()
     phones = []
 
     for conv in conversations:
-        inserted = conv.get("inserted_at", "")[:10]
+        inserted = pancake_inserted_vn_date(conv)
         if not inserted or inserted < date_start or inserted > date_stop:
             continue
-        phone_list = conv.get("recent_phone_numbers", [])
+        phone_list = conv.get("recent_phone_numbers") or []
         if not phone_list:
             continue
-        latest_phone = phone_list[0].get("phone_number", "")
+        first = phone_list[0]
+        latest_phone = (first.get("phone_number", "") if isinstance(first, dict) else str(first)).strip()
         if latest_phone and latest_phone not in seen_phones:
             seen_phones.add(latest_phone)
             phones.append({
                 "phone": latest_phone,
-                "name": conv.get("customers", [{}])[0].get("name", ""),
+                "name": (conv.get("customers") or [{}])[0].get("name", ""),
             })
 
+    print(f"📱 Pancake {page_id}: {len(conversations)} hội thoại, {len(phones)} SĐT ({date_start} → {date_stop})")
     return phones
 
 
 def get_pancake_pages_data(date_start: str, date_stop: str) -> list:
+    """Trả về [(tên page, số SĐT hoặc None nếu lỗi)]."""
     pancake_pages_data = []
     for page in PANCAKE_PAGES:
         try:
             phones = get_pancake_new_phones(page["id"], date_start, date_stop)
             pancake_pages_data.append((page["name"], len(phones)))
         except Exception as e:
-            pancake_pages_data.append((page["name"], 0))
-            print(f"❌ Lỗi Pancake {page['name']}: {e}")
+            pancake_pages_data.append((page["name"], None))
+            print(f"❌ Lỗi Pancake {page['name']}: {safe_error(e)}")
     return pancake_pages_data
 
 # ─── GOOGLE SHEET ─────────────────────────────────────────────
@@ -730,8 +800,11 @@ def build_report(
         lines.append("📱 PANCAKE - SĐT MỚI")
         page_lines = []
         for page_name, count in pancake_pages_data:
-            total_pancake_phones += count
             short = page_name.replace("Love + Rosa ", "")
+            if count is None:
+                page_lines.append(f"{short}: ⚠️ lỗi đọc Pancake (xem log)")
+                continue
+            total_pancake_phones += count
             page_lines.append(f"{short}: {count}")
         for pl in page_lines[:2]:
             lines.append(pl)
