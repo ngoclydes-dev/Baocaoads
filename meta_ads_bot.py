@@ -216,8 +216,7 @@ def get_account_stats(account_id: str, date_start: str, date_stop: str) -> dict:
 
 
 def get_total_spend_month(date_stop: str) -> float:
-    now_vn = datetime.now(VN_TZ)
-    month_start = now_vn.replace(day=1).strftime("%Y-%m-%d")
+    month_start = datetime.strptime(date_stop, "%Y-%m-%d").replace(day=1).strftime("%Y-%m-%d")
     total = 0.0
     for idx, account_id in enumerate(AD_ACCOUNTS, 1):
         if not account_id or idx in REPORT_SKIP:
@@ -377,14 +376,28 @@ def normalize_phone(raw_phone) -> str:
     return s
 
 
+def _get_apps_script_json(url: str, attempts: int = 3) -> dict:
+    """Gọi Apps Script, thử lại khi timeout/lỗi tạm thời."""
+    last_err = None
+    for n in range(1, attempts + 1):
+        try:
+            resp = requests.get(url, timeout=60)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            last_err = e
+            print(f"⚠️ Apps Script lần {n}/{attempts} lỗi: {safe_error(e)}")
+            if n < attempts:
+                time.sleep(10)
+    raise last_err
+
+
 def fetch_sheet_data() -> dict:
     if not APPS_SCRIPT_URL:
         print("❌ Thiếu APPS_SCRIPT_URL")
         return {"data": [], "livechat": [], "ci": []}
 
-    resp = requests.get(APPS_SCRIPT_URL, timeout=60)
-    resp.raise_for_status()
-    payload = resp.json()
+    payload = _get_apps_script_json(APPS_SCRIPT_URL)
     return {
         "data": payload.get("data", []),
         "livechat": payload.get("livechat", []),
@@ -398,9 +411,7 @@ def fetch_sheet_data_for_month(month: int, year: int) -> dict:
         return {"data": [], "livechat": [], "ci": []}
 
     url = f"{APPS_SCRIPT_URL}?month={month}&year={year}"
-    resp = requests.get(url, timeout=60)
-    resp.raise_for_status()
-    payload = resp.json()
+    payload = _get_apps_script_json(url)
     return {
         "data": payload.get("data", []),
         "livechat": payload.get("livechat", []),
@@ -893,7 +904,8 @@ def build_report_with_all_data(
         pancake_pages_data = None
 
     try:
-        sheet_data = fetch_sheet_data()
+        stop_dt = datetime.strptime(date_stop, "%Y-%m-%d")
+        sheet_data = fetch_sheet_data_for_month(stop_dt.month, stop_dt.year)
         rows = sheet_data["data"]
         livechat_rows = sheet_data["livechat"]
         ci_rows = sheet_data["ci"]
@@ -902,7 +914,7 @@ def build_report_with_all_data(
         ph2l_count = get_ph2l_count(livechat_rows, date_start, date_stop)
         checkin_count = get_checkin_count(ci_rows, date_start, date_stop)
     except Exception as e:
-        print(f"❌ Lỗi Sheet: {e}")
+        print(f"❌ Lỗi Sheet: {safe_error(e)}")
         sheet_phone_count = None
         appointment_count = None
         ph2l_count = None
@@ -929,7 +941,8 @@ def get_dates(days: int):
     now = datetime.now(VN_TZ)
     date_stop = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     if days == 0:
-        date_start = now.replace(day=1).strftime("%Y-%m-%d")
+        # Đầu tháng của tháng chứa date_stop (ngày 1 hằng tháng -> báo cáo tháng vừa qua)
+        date_start = (now - timedelta(days=1)).replace(day=1).strftime("%Y-%m-%d")
     else:
         date_start = (now - timedelta(days=days)).strftime("%Y-%m-%d")
     return date_start, date_stop
@@ -1020,25 +1033,33 @@ def daily_job():
 
     try:
         date_start, date_stop = get_dates(1)
-        now_vn = datetime.now(VN_TZ)
-        month_start = now_vn.replace(day=1).strftime("%Y-%m-%d")
+        stop_dt = datetime.strptime(date_stop, "%Y-%m-%d")
+        # Tháng của ngày báo cáo (ngày 1 hằng tháng -> báo cáo ngày cuối tháng trước)
+        month_start = stop_dt.replace(day=1).strftime("%Y-%m-%d")
 
-        # Lấy dữ liệu sheet
-        sheet_data = fetch_sheet_data()
-        rows = sheet_data["data"]
-        livechat_rows = sheet_data["livechat"]
-        ci_rows = sheet_data["ci"]
+        # Lấy dữ liệu sheet theo tháng của ngày báo cáo
+        sheet_ok = True
+        try:
+            sheet_data = fetch_sheet_data_for_month(stop_dt.month, stop_dt.year)
+            rows = sheet_data["data"]
+            livechat_rows = sheet_data["livechat"]
+            ci_rows = sheet_data["ci"]
 
-        # Số liệu ngày hôm qua
-        sheet_phone_count = get_new_phone_count_sheet(rows, date_start, date_stop)
-        appointment_count = get_appointment_count(rows, date_start, date_stop)
-        ph2l_count = get_ph2l_count(livechat_rows, date_start, date_stop)
-        checkin_count = get_checkin_count(ci_rows, date_start, date_stop)
+            # Số liệu ngày hôm qua
+            sheet_phone_count = get_new_phone_count_sheet(rows, date_start, date_stop)
+            appointment_count = get_appointment_count(rows, date_start, date_stop)
+            ph2l_count = get_ph2l_count(livechat_rows, date_start, date_stop)
+            checkin_count = get_checkin_count(ci_rows, date_start, date_stop)
 
-        # Số liệu cả tháng (dùng cho KPI tháng)
-        sdt_month = get_new_phone_count_sheet(rows, month_start, date_stop)
-        checkin_month = get_checkin_count(ci_rows, month_start, date_stop)
-        ph2l_month = get_ph2l_count(livechat_rows, month_start, date_stop)
+            # Số liệu cả tháng (dùng cho KPI tháng)
+            sdt_month = get_new_phone_count_sheet(rows, month_start, date_stop)
+            checkin_month = get_checkin_count(ci_rows, month_start, date_stop)
+            ph2l_month = get_ph2l_count(livechat_rows, month_start, date_stop)
+        except Exception as e:
+            sheet_ok = False
+            print(f"❌ Lỗi Sheet: {safe_error(e)}")
+            sheet_phone_count = appointment_count = ph2l_count = checkin_count = None
+            sdt_month = checkin_month = ph2l_month = None
 
         pancake_pages_data = get_pancake_pages_data(date_start, date_stop)
         total_spend_month = get_total_spend_month(date_stop)
@@ -1066,11 +1087,15 @@ def daily_job():
             kpi_is_monthly=False,
             total_spend_month=total_spend_month,
         )
+        if not sheet_ok:
+            report += "\n⚠️ Không lấy được dữ liệu Sheet (Apps Script lỗi/timeout), các số liệu Sheet và KPI bị bỏ qua."
         print("=== NỘI DUNG TIN NHẮN ===")
         print(repr(report))
         send_telegram_with_buttons(report)
         print("✅ Đã gửi báo cáo lên Telegram.")
 
+        if not sheet_ok:
+            return
         check_kpi_cost_alert(
             sheet_phone_count or 0,
             checkin_count or 0,
